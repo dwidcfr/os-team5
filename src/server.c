@@ -9,15 +9,24 @@
    poll() says it is readable, and then with a single read(), so a client that
    connects and says nothing costs nothing and blocks nobody.
 
+   Part 2: the server remembers. Every change of a job is first written to
+   the journal jobs.log (see job.c), and every finished job's output is first
+   written to out/<id>; only then is the change made and anybody answered.
+   At start the journal is replayed, so a server killed with kill -9 and
+   started again in the same directory has lost nothing.
+
    Usage: ./server <port> [priority|fifo]      (default: priority)
    kill -USR1 <server pid> switches between the two policies while it runs. */
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +39,8 @@
 #define TICK_MS    250            /* poll timeout: how often aging runs      */
 #define AGING_SECS 5              /* a waiting job gains 1 priority per 5 s  */
 #define SEND_TIMEOUT 2            /* seconds a write may block on one peer   */
+#define JOURNAL    "jobs.log"     /* in the directory the server started in  */
+#define OUT_DIR    "out"          /* one file per finished job: out/T5-7     */
 
 /* ---------------------------------------------------------------------------
    Connections
@@ -229,6 +240,32 @@ static void dispatch(void) {
     }
 }
 
+/* out/T5-7 — where a job's output lives, for fetch, across restarts. */
+static void out_path(const char *id, char *buf, size_t size) {
+    snprintf(buf, size, OUT_DIR "/%s", id);
+}
+
+/* Save a job's output in its own file BEFORE the job is journalled as
+   finished: a journal that says DONE always has its output beside it.
+   Written to a temporary name, fsync'd, then renamed, so out/<id> is either
+   the whole output or not there at all. */
+static int save_output(const char *id, const char *buf, size_t len) {
+    char path[64], tmp[72];
+    out_path(id, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { perror(tmp); return -1; }
+    int bad = (len > 0 && write_all(fd, buf, len) < 0) || fsync(fd) < 0;
+    close(fd);
+    if (bad || rename(tmp, path) < 0) {
+        perror(path);
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 /* The whole payload of a REPORT has arrived. */
 static void finish_report(int ci) {
     conn_t *c = &conns[ci];
@@ -236,29 +273,65 @@ static void finish_report(int ci) {
 
     if (j != NULL && j->worker == ci) {
         c->free_slots++;
-        free(j->out);
-        j->out = c->rep_buf;            /* the job keeps the output for fetch */
-        j->out_len = c->rep_got;
-        c->rep_buf = NULL;
         j->worker = -1;
-        /* A job cancelled while it ran already says CANCELLED: the client
-           was told so, and that is what it stays. */
+        save_output(j->id, c->rep_buf, c->rep_got);   /* 1. the output file */
+        /* 2. the journal and the table. A job cancelled while it ran already
+           says CANCELLED: the client was told so, and that is what it stays. */
         if (!job_finished(j))
             job_set_state(j, c->rep_state, c->rep_num);
         printf("job %s finished on worker %d\n", j->id, c->wnum);
-    } else {
-        free(c->rep_buf);               /* a report for a job not ours: drop */
-        c->rep_buf = NULL;
     }
+    free(c->rep_buf);                   /* the output is in its file now */
+    c->rep_buf = NULL;
     c->rep_active = 0;
 }
 
+/* A worker reports only final states. */
 static int parse_report_state(const char *s, jstate *out) {
-    if (strcmp(s, "DONE") == 0)           { *out = J_DONE;           return 0; }
-    if (strcmp(s, "KILLED_TIMEOUT") == 0) { *out = J_KILLED_TIMEOUT; return 0; }
-    if (strcmp(s, "KILLED_SIGNAL") == 0)  { *out = J_KILLED_SIGNAL;  return 0; }
-    if (strcmp(s, "CANCELLED") == 0)      { *out = J_CANCELLED;      return 0; }
-    return -1;
+    if (job_state_from_name(s, out) < 0) return -1;
+    return (*out == J_QUEUED || *out == J_RUNNING) ? -1 : 0;
+}
+
+/* No journal means an empty table, and ids start again at T5-1: output files
+   left from an older table would answer for the wrong jobs. Remove them. */
+static void clear_stale_output(void) {
+    DIR *d = opendir(OUT_DIR);
+    if (d == NULL) return;
+    char prefix[16], path[300];
+    snprintf(prefix, sizeof prefix, "T%d-", TEAM_NO);
+    struct dirent *e;
+    int n = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, prefix, strlen(prefix)) != 0) continue;
+        snprintf(path, sizeof path, OUT_DIR "/%s", e->d_name);
+        if (unlink(path) == 0) n++;
+    }
+    closedir(d);
+    if (n > 0) printf("server: no journal, removed %d old output file(s)\n", n);
+}
+
+/* Answer FETCH from out/<id>. A finished job with no file (cancelled before
+   it ever ran) has empty output. */
+static void send_output(int fd, const job_t *j) {
+    char path[64];
+    out_path(j->id, path, sizeof path);
+    int in = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (in < 0 || fstat(in, &st) < 0) {
+        if (in >= 0) close(in);
+        write_line(fd, "OUTPUT 0");
+        return;
+    }
+    WRITE_LINEF(fd, "OUTPUT %lld", (long long)st.st_size);
+    char buf[65536];
+    off_t left = st.st_size;
+    while (left > 0) {
+        ssize_t r = read(in, buf, sizeof buf < (size_t)left ? sizeof buf : (size_t)left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0 || write_all(fd, buf, (size_t)r) < 0) break;
+        left -= r;
+    }
+    close(in);
 }
 
 static void worker_line(int ci, const char *line) {
@@ -305,7 +378,7 @@ static void client_line(int ci, const char *line) {
                 || strlen(cmd) >= CMD_MAX) {
             write_line(fd, "ERR bad submit");
         } else if ((j = job_new(cmd, timeout, prio)) == NULL) {
-            write_line(fd, "ERR job table full");
+            write_line(fd, "ERR job not accepted (table full or journal not written)");
         } else {
             WRITE_LINEF(fd, "ID %s", j->id);
         }
@@ -325,16 +398,19 @@ static void client_line(int ci, const char *line) {
         } else if (job_finished(j)) {
             WRITE_LINEF(fd, "ALREADY_FINISHED %s", j->id);
         } else {
+            /* Journal first: CANCELLED is on the disk before anybody hears
+               of it, the worker included. */
+            int was_running = (j->state == J_RUNNING);
+            job_set_state(j, J_CANCELLED, 0);
             /* A running job lives on a worker, and only the worker can
                signal it. Its slot is freed when the worker's REPORT comes. */
-            if (j->state == J_RUNNING && j->worker >= 0 && !j->cancel_sent) {
+            if (was_running && j->worker >= 0 && !j->cancel_sent) {
                 char msg[LINE_MAX_];
                 snprintf(msg, sizeof msg, "CANCEL %s", j->id);
                 j->cancel_sent = 1;
                 if (write_line(conns[j->worker].fd, msg) < 0)
                     close_conn(j->worker);
             }
-            job_set_state(j, J_CANCELLED, 0);
             WRITE_LINEF(fd, "CANCELLED %s", j->id);
         }
 
@@ -344,8 +420,7 @@ static void client_line(int ci, const char *line) {
         } else if (!job_finished(j)) {
             WRITE_LINEF(fd, "NOTFINISHED %s", j->id);
         } else {
-            WRITE_LINEF(fd, "OUTPUT %zu", j->out_len);
-            if (j->out_len > 0) write_all(fd, j->out, j->out_len);
+            send_output(fd, j);
         }
 
     } else {
@@ -459,6 +534,12 @@ int main(int argc, char *argv[]) {
     printf("server: listening on port %d\n", port);
     printf("server: policy %s\n", policy == POLICY_FIFO ? "fifo" : "priority with aging");
 
+    /* Part 2: get the table back before anybody is served. The poll loop has
+       not started, so no client can see a half-restored table. */
+    if (mkdir(OUT_DIR, 0755) < 0 && errno != EEXIST) { perror(OUT_DIR); return 1; }
+    if (access(JOURNAL, F_OK) < 0) clear_stale_output();
+    if (job_journal_start(JOURNAL) < 0) { perror(JOURNAL); return 1; }
+
     struct pollfd pfd[MAX_CONN + 1];
     int           who[MAX_CONN + 1];    /* pfd[k] belongs to conns[who[k]] */
 
@@ -492,6 +573,7 @@ int main(int argc, char *argv[]) {
 
     printf("server: SIGTERM received, shutting down\n");
     close(L);
+    job_journal_close();
     for (int i = 0; i < MAX_CONN; i++)
         if (conns[i].fd >= 0) close(conns[i].fd);
     return 0;

@@ -3,3 +3,7 @@
 /client
 tests/logs/
 *.o
+
+# Part 2: the server's journal and the jobs' output files
+jobs.log
+out/

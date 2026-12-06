@@ -6,7 +6,7 @@ CFLAGS = -Wall -Wextra -O2
 
 all: server worker client
 
-server: src/server.c src/job.c src/job.h src/proto.h src/net.h
+server: src/server.c src/job.c src/job.h src/journal.h src/proto.h src/net.h
 	$(CC) $(CFLAGS) -o server src/server.c src/job.c
 
 worker: src/worker.c src/proto.h src/net.h

@@ -41,6 +41,21 @@ Needs only `build-essential` on Ubuntu 22.04 or 24.04.
 
 `kill -USR1 <server pid>` switches the running server between the two policies.
 
+## Part 2: nothing accepted is lost
+
+The server keeps a journal, `jobs.log`, in the directory it is started from.
+Every change of a job is written there first (and `fsync`'d by `journal.h`),
+then made, then answered. Each finished job's output is saved in `out/<id>`
+before the job is journalled as finished. When the server starts it replays
+`jobs.log`: finished jobs keep their result and output, queued jobs stay
+queued, jobs that were running go back to the queue and run again, and new ids
+continue after the old ones. Delete `jobs.log` (and `out/`) to start empty.
+
+```
+SUBMIT T5-7 10 0 1796529087 sort big.txt     id timeout priority time command
+STATE  T5-7 DONE 0 1796529090                id state code time
+```
+
 ## Policy
 
 **Priority with aging.** Priority is 0–9; 9 is the highest, the default 0 is the
@@ -52,10 +67,10 @@ every job at priority 0 this is exactly FIFO.
 ## Tests
 
 ```
-bash tests/run_54.sh          # the twelve rows of §5.4, on 127.0.0.1:5000
+bash tests/run_54.sh          # rows 1-12 of Details 1 §5.4 and row 13 of Details 2, on 127.0.0.1:5000
 bash tests/policy_demo.sh     # a trace proving the policy, for the report
 bash tests/eight_clients.sh [host] [port]
-gcc -Wall -Isrc -o /tmp/jlc tests/job_line_check.c src/job.c && /tmp/jlc
+gcc -Wall -Isrc -o /tmp/jc tests/journal_check.c src/job.c && /tmp/jc   # replay, torn line, ids
 ```
 
 ## Layout
@@ -63,10 +78,13 @@ gcc -Wall -Isrc -o /tmp/jlc tests/job_line_check.c src/job.c && /tmp/jlc
 ```
 src/net.h        networking helpers from Homework 2, unchanged
 src/proto.h      team number, sizes, job states, framing helpers
-src/job.[ch]     the job table and the one function that changes a state
+src/journal.h    the journal helpers from Details 2, unchanged
+src/job.[ch]     the job table, the one function that changes a state, the journal
 src/server.c     the server
 src/worker.c     the worker
 src/client.c     the client
 docs/PROTOCOL.md the wire format
+docs/COMPONENTS.md what each owner explains at the fair, and where in the code
+docs/report.md   the source of report.pdf
 tests/           test and demo scripts; their logs go to tests/logs/
 ```

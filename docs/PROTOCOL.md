@@ -36,6 +36,10 @@ quotes behave exactly as they do in a terminal.
 The server answers one request and closes the connection: the client makes one
 request, prints one answer and exits.
 
+The answers survive a server restart: every change is journalled in `jobs.log`
+before it is answered, and `OUTPUT` is read from the job's file `out/<id>`.
+After a restart a job that was `RUNNING` answers `QUEUED` until it runs again.
+
 ## Worker to server
 
 | Message | Meaning |

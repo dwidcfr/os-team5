@@ -147,46 +147,91 @@ one-second grace period — `check_timeouts()` and `kill_job()`.
 
 ## 4. Durability and recovery
 
-**Yours:** `src/job.c` / `job.h` (the table, `job_set_state()`, `job_to_line()`,
-`job_from_line()`), and in `src/server.c` the `CANCEL` branch of
-`client_line()`, `finish_report()`, `release_job()`, `close_conn()`.
+**Yours:** `src/job.c` / `job.h` (the table, `job_set_state()`, `job_apply()`,
+`job_new()`, `job_journal_start()`), `src/journal.h` (given, unchanged), and in
+`src/server.c` the `CANCEL` branch of `client_line()`, `finish_report()`,
+`save_output()`, `send_output()`, `release_job()`, `close_conn()`.
+The tests: row 13 in `tests/run_54.sh` and `tests/journal_check.c`.
 
-**How it works.** Every job lives in one table, and `job_set_state()` is the
-only function that assigns a state — `grep -rn -- '->state = ' src/` finds
-exactly one line. It also logs every change, which is why the server's output is
-a full trace. `job_to_line()` / `job_from_line()` turn a record into one line of
-text and back (checked by `tests/job_line_check.c`); Phase 2 persistence plugs
-straight into them.
+**How it works.** Every job lives in one table. Every change is first written
+as one line into `jobs.log`, then applied to the table, then answered:
 
-**The question:** *"I cancel a running job. Which processes notice, and how?"*
+```
+journal_append(line)   →   job_apply(line)   →   answer the client
+   (on the disk)            (in memory)
+```
+
+Two kinds of line, both written by `job.c`:
+
+```
+SUBMIT T5-7 10 0 1796529087 sort big.txt     id timeout priority time command
+STATE  T5-7 DONE 0 1796529090                id STATE code time
+```
+
+`job_new()` writes `SUBMIT`, `job_set_state()` writes `STATE`; both then call
+`job_apply()` with **the same line** that is now on the disk. `job_apply()` is
+the only code that changes the table (`grep -rn -- '->state = ' src/` finds one
+line, in `apply_state()`), and it **never writes the journal**. The time on each
+line keeps the queue order and the aging right after a restart.
+
+**At start** (`job_journal_start()`, called in `main()` before the poll loop):
+1. `journal_read_open` + `journal_next` in a loop: `job_apply()` every line.
+   A line it does not understand is skipped. No `jobs.log` = empty table.
+2. `journal_open` for appending — this also cuts off a torn last line.
+3. Every job still `RUNNING` goes back to `QUEUED` through `job_set_state()`,
+   so that change is journalled too. It runs again from the start.
+4. `next_num` was raised by every `SUBMIT` replayed: ids continue, never repeat.
+
+**Output.** `finish_report()` first saves the output with `save_output()` —
+`out/T5-7.tmp`, `fsync`, `rename` to `out/T5-7` — and only then journals
+`DONE`. So a journal that says `DONE` always has its output beside it.
+`FETCH` reads the file (`send_output()`); nothing is kept in memory.
+
+**The fair asks:** *"Show the line that is written before the answer."*
+In `client_line()`, `SUBMIT`: `job_new()` → inside it `journal_write(line)` →
+only after `job_new()` returns does `WRITE_LINEF(fd, "ID %s", ...)` run.
+If the line was not written, `job_new()` returns NULL and the client gets an
+`ERR`, never an id.
+
+**"Why fsync?"** `write()` only hands the bytes to the OS, which writes them to
+the disk later. `kill -9` ends the server, not the OS, so those bytes still
+reach the disk. A power cut ends the OS too: only `fsync` (inside
+`journal_append`) makes the line survive that.
+
+**"A command that must not run twice?"** A job `RUNNING` at the crash runs
+again from the start. `echo paid >> ledger.txt` would write two lines;
+`mv a.txt b.txt` would succeed, then fail with exit code 1 the second time.
+
+**The question from Phase 1:** *"I cancel a running job. Which processes
+notice, and how?"*
 
 1. The **client** sends `CANCEL <id>` and exits after the answer.
-2. The **server** (`client_line()`): the job is `RUNNING`, so it sends
-   `CANCEL <id>` to the worker that runs it, marks `cancel_sent`, calls
-   `job_set_state(..., J_CANCELLED)` and answers `CANCELLED <id>`.
+2. The **server** (`client_line()`): `job_set_state(..., J_CANCELLED)` —
+   journalled first — then, because the job was `RUNNING`, it sends
+   `CANCEL <id>` to its worker, marks `cancel_sent`, and answers `CANCELLED <id>`.
 3. The **worker** (`server_line()` → `kill_job(s, R_CANCEL)`) records the reason
    and sends `SIGKILL` to the job's process group.
 4. The **shell and everything it started** die.
 5. The kernel sends the worker **`SIGCHLD`**; the handler pokes the self-pipe,
    `poll()` wakes, `reap()` collects the shell, `drain()` reads the pipe to EOF.
 6. `report_finished()` sends `REPORT <id> CANCELLED`. The server's
-   `finish_report()` gives the slot back; the state stays `CANCELLED`, because
-   that is what the client was already told.
+   `finish_report()` saves the output and gives the slot back; the state stays
+   `CANCELLED`, because that is what the client was already told.
 
 **What happens when a worker says goodbye.** On `SIGTERM` the worker kills,
 reaps and reports its jobs as `KILLED SIGNAL 9`, then sends `GOODBYE`. If a
 worker's connection simply drops, `close_conn()` calls `release_job()`, which
-puts every job still `RUNNING` there back to `QUEUED`; it runs again on the next
-free worker.
+puts every job still `RUNNING` there back to `QUEUED` (journalled); it runs
+again on the next free worker. A requeued job enters the back of the queue,
+like any job that re-enters it.
 
-**Known Phase 1 limit — say it before you are asked.** If a worker is killed
-with `SIGKILL` it cannot clean up, so its job keeps running on that machine and
-also runs again elsewhere after the requeue. A vanishing worker is Phase 2's
-subject; `prctl(PR_SET_PDEATHSIG)` in the child and a persistent job table are
-the natural next steps.
+**When the server dies,** each worker sees its connection close, kills its jobs
+and exits. Start the server again, then the workers (Details 2 §2.4: the worker
+does not have to reconnect by itself).
 
-**Change it live:** make the server write `job_to_line()` to a file on every
-`job_set_state()`, and read the file back at start-up.
+**Change it live:** add a third kind of line, e.g. `PRIORITY <id> <p>`, written
+by a new function and understood by `job_apply()`; or make a requeued job keep
+its old place in the queue (`apply_state()`, the `J_QUEUED` branch).
 
 ---
 
@@ -202,7 +247,7 @@ report came from."*
 git clone <repository> team5 && cd team5
 make
 ls server worker client
-bash tests/run_54.sh
+bash tests/run_54.sh            # rows 1-13
 ```
 The trace comes from `bash tests/policy_demo.sh`; the server's own log of that
 run is `tests/logs/policy.log`. Every line in it is printed by the server — by
@@ -214,7 +259,8 @@ itself, not something written by hand.
 - *Why no folders called `server`, `worker`, `client`?* `gcc -o server` fails if
   a directory of that name already exists.
 - *Why are the binaries not in git?* They are build output; `.gitignore` keeps
-  them out so a fresh clone proves `make` works.
+  them out so a fresh clone proves `make` works. The same for `jobs.log` and
+  `out/`: they are the server's data, not source.
 
 **Change it live:** add a `make test` target that runs `tests/run_54.sh`.
 
@@ -222,11 +268,18 @@ itself, not something written by hand.
 
 ## Before the fair
 
-- Server and at least one worker on **two physical laptops** — a one-laptop
-  demo scores zero for the whole project. Practise with bridged networking.
-- Start the server first, then `./worker <server-laptop-ip> <port> [K]` on the
-  other laptop. Firewalls can stay closed on the worker side: the worker
-  connects out to the server.
+- Server and at least one worker on **two machines**: two laptops on one
+  network, or one laptop with two virtual machines (Details 2 §6). Each machine
+  shows its address with `ip a`; the worker gets the server's address, never
+  `127.0.0.1`. Server and worker on the same machine score zero.
+- Start the server first, then `./worker <server-ip> <port> [K]` on the other
+  machine. The worker connects out to the server.
+- The demo (1–2 minutes): a job submitted, its status and output across the two
+  machines; then `kill -9` the server in the middle of a job, `kill -TERM` the
+  worker if it is still there, start the server again in the **same
+  directory** (that is where `jobs.log` and `out/` are), then the worker —
+  nothing is lost.
 - The examiner may kill a worker mid-job, start eight clients at once
   (`tests/eight_clients.sh <ip> <port>`), or change K — that means restarting a
   worker with a different K; the server learns it from `HELLO`.
+- Have the uploaded commit checked out and built (`git log -1` shows it).

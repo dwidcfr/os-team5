@@ -23,6 +23,7 @@ LOG=tests/logs/policy.log
 mkdir -p tests/logs
 
 make -s
+rm -rf jobs.log out              # a fresh table: no jobs left from other runs
 ./server $PORT >"$LOG" 2>&1 & SRV=$!
 sleep 0.3
 ./worker 127.0.0.1 $PORT 1 >/dev/null 2>&1 & WRK=$!

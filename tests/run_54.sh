@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# tests/run_54.sh — the twelve rows of §5.4, run the way the assistant's script
-# runs them: everything on one machine over 127.0.0.1:5000, commands exactly as
-# written in the table. One PASS/FAIL line per row; exit code = number of FAILs.
+# tests/run_54.sh — the twelve rows of Details 1 §5.4 and row 13 of Details 2
+# §4, run the way the assistant's script runs them: everything on one machine
+# over 127.0.0.1:5000, commands exactly as written in the table. One PASS/FAIL
+# line per row; exit code = number of FAILs.
+#
+# The server keeps jobs.log and out/ in the directory it starts in (the root of
+# the repository); the run starts by deleting both, so it starts from nothing.
 #
 #   bash tests/run_54.sh
 #
@@ -52,6 +56,8 @@ if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     echo "port $PORT is busy — stop whatever is using it first"
     exit 99
 fi
+
+rm -rf jobs.log out
 
 # ---------------------------------------------------------------------------
 # 1. make; ./server 5000 &; ./worker 127.0.0.1 5000 1 &
@@ -265,6 +271,53 @@ if [ "$st" = "$id KILLED SIGNAL 9" ] && [ "$left" -eq 0 ] && [ "$wgone" -eq 1 ] 
     ok 12 "KILLED SIGNAL 9; nothing running; worker gone; server exits and restarts at once"
 else
     bad 12 "status='$st' left=$left worker_gone=$wgone server_gone=$sgone restarted=$restarted"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. Delete jobs.log; ./server 5000 &; ./worker 127.0.0.1 5000 1 &.
+#     $C submit "echo a" 10 -> A; 2 s later $C submit "sleep 4" 20 -> B and
+#     $C submit "echo c" 10 -> C; 1 s later kill -9 <server pid> and
+#     kill -TERM <worker pid>; when both have exited, ./server 5000 & and then
+#     ./worker 127.0.0.1 5000 1 &; 12 s later status of A, B and C; fetch of A
+#     and of C; $C submit "echo d" 10 -> D
+# Expected: A DONE 0 · B DONE 0 · C DONE 0; a; c; D differs from A, B and C
+# ---------------------------------------------------------------------------
+kill -TERM "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; SRV=""
+
+rm -f jobs.log
+./server $PORT >"$LOGS/server13a.log" 2>&1 & SRV=$!
+sleep 0.5
+./worker 127.0.0.1 $PORT 1 >"$LOGS/worker13a.log" 2>&1 & WRK=$!
+sleep 0.5
+A=$(first $C submit "echo a" 10)
+sleep 2
+B=$(first $C submit "sleep 4" 20)
+Cj=$(first $C submit "echo c" 10)
+sleep 1
+kill -9 "$SRV"
+kill -TERM "$WRK" 2>/dev/null          # it may already have left with the server
+wait "$SRV" "$WRK" 2>/dev/null
+SRV=""; WRK=""
+cp jobs.log "$LOGS/jobs13-at-crash.log" 2>/dev/null
+
+./server $PORT >"$LOGS/server13b.log" 2>&1 & SRV=$!
+sleep 0.5
+./worker 127.0.0.1 $PORT 1 >"$LOGS/worker13b.log" 2>&1 & WRK=$!
+sleep 12
+sA=$(first $C status "$A")
+sB=$(first $C status "$B")
+sC=$(first $C status "$Cj")
+fA=$(first $C fetch "$A")
+fC=$(first $C fetch "$Cj")
+D=$(first $C submit "echo d" 10)
+cp jobs.log "$LOGS/jobs13-after.log" 2>/dev/null
+
+if [ "$sA" = "$A DONE 0" ] && [ "$sB" = "$B DONE 0" ] && [ "$sC" = "$Cj DONE 0" ] \
+   && [ "$fA" = "a" ] && [ "$fC" = "c" ] && [[ "$D" =~ ^T5-[0-9]+$ ]] \
+   && [ "$D" != "$A" ] && [ "$D" != "$B" ] && [ "$D" != "$Cj" ]; then
+    ok 13 "$sA · $sB · $sC; $fA; $fC; $D is new"
+else
+    bad 13 "A='$sA' B='$sB' C='$sC' fetchA='$fA' fetchC='$fC' D='$D'"
 fi
 
 echo "----"

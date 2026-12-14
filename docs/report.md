@@ -137,10 +137,47 @@ the disk, but after a power cut only lines that were `fsync`'d survive.
 
 # 5. One real failure
 
-> **TODO — the team writes this section** from something that really went wrong
-> while building the project: the log lines you saw, how you found the cause,
-> and what you changed (with the commit). Details 2 §5 requires your own logs;
-> do not invent them.
+**What went wrong.** Once the journal was in, the policy trace of section 3
+stopped proving anything. When a run of `tests/policy_demo.sh` had been stopped
+half way (Ctrl+C), the next run printed one dispatch line too few:
+
+```
+== Part 1: priority beats arrival order
+   queued: T5-5 (priority 0), then T5-6 (priority 9)
+   dispatched: T5-6 (priority 9, effective 9)
+                                        <- T5-5 missing
+```
+
+The ids already gave it away: Part 1 should queue T5-2 and T5-3, not T5-5 and
+T5-6. The original logs were not kept, so for this report we removed the fix
+again and reproduced the failure (14 December). These are the first lines of
+the second run's server log, `tests/logs/failure-stale-journal.log`:
+
+```
+server: journal jobs.log: 4 line(s) replayed, 0 skipped, 3 job(s), next id T5-4
+job T5-1 requeued: it was running when the server stopped
+job T5-3 sent to worker 1 (priority 9, effective 9)     <- jobs of the old run
+job T5-2 sent to worker 1 (priority 0, effective 0)
+job T5-1 sent to worker 1 (priority 0, effective 0)     <- old "sleep 3"
+job T5-4 accepted: "sleep 3" timeout 10 priority 0      <- this run starts here
+job T5-5 accepted: "echo low" timeout 10 priority 0
+job T5-6 accepted: "echo high" timeout 10 priority 9
+```
+
+**How we found the cause.** The `replayed` line at the top: the demo starts its
+server in the root of the repository, where `jobs.log` from the interrupted run
+was still lying. The server did exactly what Part 2 demands, no accepted job is
+lost, and ran the three old jobs first. The old `sleep 3` held the only slot
+(K = 1) for the first seconds of the new run, so T5-5 had not been dispatched
+yet when the script read the log. Even an uninterrupted second run was wrong in
+a smaller way: its ids started at T5-10 and no longer matched this report.
+
+**What we changed.** The demo starts from an empty table: `rm -rf jobs.log out`
+before it starts the server (commit `9d986b7`, `tests/policy_demo.sh`; `tests/run_54.sh`
+does the same at its start). With the same stale `jobs.log` in place,
+the fixed script logs `0 line(s) replayed ... next id T5-1` and prints the
+trace of section 3 again. The lesson: once the server keeps state on disk, a
+test must decide which state it starts from.
 
 # 6. Who owns what
 

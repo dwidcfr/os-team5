@@ -1,0 +1,77 @@
+server: listening on port 5001
+server: policy priority with aging
+server: journal jobs.log: 4 line(s) replayed, 0 skipped, 3 job(s), next id T5-4
+job T5-1 requeued: it was running when the server stopped
+job T5-1 -> QUEUED
+worker 1 connected, K=1
+job T5-3 sent to worker 1 (priority 9, effective 9)
+job T5-3 -> RUNNING
+job T5-3 -> DONE 0
+job T5-3 finished on worker 1
+job T5-2 sent to worker 1 (priority 0, effective 0)
+job T5-2 -> RUNNING
+job T5-2 -> DONE 0
+job T5-2 finished on worker 1
+job T5-1 sent to worker 1 (priority 0, effective 0)
+job T5-1 -> RUNNING
+client connected: SUBMIT 10 0 sleep 3
+job T5-4 accepted: "sleep 3" timeout 10 priority 0
+client connected: SUBMIT 10 0 echo low
+job T5-5 accepted: "echo low" timeout 10 priority 0
+client connected: SUBMIT 10 9 echo high
+job T5-6 accepted: "echo high" timeout 10 priority 9
+job T5-1 -> DONE 0
+job T5-1 finished on worker 1
+job T5-6 sent to worker 1 (priority 9, effective 9)
+job T5-6 -> RUNNING
+job T5-6 -> DONE 0
+job T5-6 finished on worker 1
+job T5-4 sent to worker 1 (priority 0, effective 0)
+job T5-4 -> RUNNING
+client connected: SUBMIT 20 0 sleep 11
+job T5-7 accepted: "sleep 11" timeout 20 priority 0
+client connected: SUBMIT 10 0 echo old
+job T5-8 accepted: "echo old" timeout 10 priority 0
+job T5-5 aged to priority 1
+job T5-4 -> DONE 0
+job T5-4 finished on worker 1
+job T5-5 sent to worker 1 (priority 0, effective 1)
+job T5-5 -> RUNNING
+job T5-5 -> DONE 0
+job T5-5 finished on worker 1
+job T5-7 sent to worker 1 (priority 0, effective 0)
+job T5-7 -> RUNNING
+job T5-8 aged to priority 1
+job T5-8 aged to priority 2
+client connected: SUBMIT 10 1 echo new
+job T5-9 accepted: "echo new" timeout 10 priority 1
+server: policy switched to fifo
+client connected: SUBMIT 10 0 sleep 3
+job T5-10 accepted: "sleep 3" timeout 10 priority 0
+client connected: SUBMIT 10 0 echo first
+job T5-11 accepted: "echo first" timeout 10 priority 0
+client connected: SUBMIT 10 9 echo second
+job T5-12 accepted: "echo second" timeout 10 priority 9
+job T5-7 -> DONE 0
+job T5-7 finished on worker 1
+job T5-8 sent to worker 1 (priority 0, effective 0)
+job T5-8 -> RUNNING
+job T5-8 -> DONE 0
+job T5-8 finished on worker 1
+job T5-9 sent to worker 1 (priority 1, effective 1)
+job T5-9 -> RUNNING
+job T5-9 -> DONE 0
+job T5-9 finished on worker 1
+job T5-10 sent to worker 1 (priority 0, effective 0)
+job T5-10 -> RUNNING
+job T5-10 -> DONE 0
+job T5-10 finished on worker 1
+job T5-11 sent to worker 1 (priority 0, effective 0)
+job T5-11 -> RUNNING
+job T5-11 -> DONE 0
+job T5-11 finished on worker 1
+job T5-12 sent to worker 1 (priority 9, effective 9)
+job T5-12 -> RUNNING
+job T5-12 -> DONE 0
+job T5-12 finished on worker 1
+server: SIGTERM received, shutting down
